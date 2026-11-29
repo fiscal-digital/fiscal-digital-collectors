@@ -29,13 +29,17 @@ locals {
 
 # ─── Lambda ──────────────────────────────────────────────────────────────────
 
+# memory_size 1024: com 512 MB a maioria dos runs de nov/2026 morria com
+# Runtime.OutOfMemory (PDFs de ate ~105 MB, 3 downloads simultaneos no pior
+# caso). O dobro de memoria tambem dobra a CPU, o que encurta os runs que
+# batiam nos 300 s.
 resource "aws_lambda_function" "collector" {
   function_name    = "fiscal-digital-collector-prod"
   role             = aws_iam_role.collector.arn
   handler          = "index.handler"
   runtime          = "nodejs24.x"
   timeout          = 300
-  memory_size      = 512
+  memory_size      = 1024
   filename         = data.archive_file.placeholder.output_path
   source_code_hash = data.archive_file.placeholder.output_base64sha256
 
