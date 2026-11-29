@@ -24,6 +24,42 @@ const logger = createLogger('collector')
 // referencia de 60/min da API.
 const pdfLimiter = new RateLimiter(60)
 
+/**
+ * Limita quantos downloads do host de dados ficam em memoria ao mesmo tempo.
+ * O RateLimiter so espaca os INICIOS; um PDF de 100 MB ainda baixa quando os
+ * proximos ja comecaram. Com 50 cidades em paralelo e o PDF inteiro em buffer,
+ * a Lambda de 512 MB morria com Runtime.OutOfMemory na maioria dos runs de
+ * novembro/2026 (maior PDF do mes: 104,5 MB; p90: 13,5 MB) e o watermark da
+ * passada nao era gravado.
+ */
+export class Semaphore {
+  private active = 0
+  private readonly waiting: Array<() => void> = []
+
+  constructor(private readonly max: number) {
+    if (!(max >= 1)) throw new Error(`Semaphore: max deve ser >= 1, recebeu ${max}`)
+  }
+
+  async run<T>(task: () => Promise<T>): Promise<T> {
+    if (this.active >= this.max) {
+      await new Promise<void>(resolve => this.waiting.push(resolve))
+    } else {
+      this.active++
+    }
+    try {
+      return await task()
+    } finally {
+      const next = this.waiting.shift()
+      // Passa o slot direto para o proximo da fila (active nao muda).
+      if (next) next()
+      else this.active--
+    }
+  }
+}
+
+export const MAX_CONCURRENT_DOWNLOADS = 3
+const downloadSlots = new Semaphore(MAX_CONCURRENT_DOWNLOADS)
+
 // Keywords that signal fiscally relevant acts
 const KEYWORDS = [
   'dispensa de licitação',
@@ -209,16 +245,21 @@ export async function cacheRawTxt(gazette: Gazette): Promise<boolean> {
   if (!key) return false
   if (await s3ObjectExists(key)) return false
 
+  const txtUrl = gazette.txt_url
+  return downloadSlots.run(() => fetchAndStoreRawTxt(gazette, txtUrl, key))
+}
+
+async function fetchAndStoreRawTxt(gazette: Gazette, txtUrl: string, key: string): Promise<boolean> {
   try {
     await pdfLimiter.acquire()
-    const response = await fetch(gazette.txt_url, { headers: { 'User-Agent': USER_AGENT } })
+    const response = await fetch(txtUrl, { headers: { 'User-Agent': USER_AGENT } })
     if (!response.ok) {
-      logger.warn('raw txt fetch falhou', { txtUrl: gazette.txt_url, status: response.status })
+      logger.warn('raw txt fetch falhou', { txtUrl, status: response.status })
       return false
     }
     const text = await response.text()
     if (!text.trim()) {
-      logger.warn('raw txt vazio — skip', { txtUrl: gazette.txt_url })
+      logger.warn('raw txt vazio — skip', { txtUrl })
       return false
     }
     const sha256 = crypto.createHash('sha256').update(text, 'utf-8').digest('hex')
@@ -231,7 +272,7 @@ export async function cacheRawTxt(gazette: Gazette): Promise<boolean> {
       CacheControl: 'public, max-age=31536000, immutable',
       Metadata: {
         sha256,
-        'source-url': gazette.txt_url,
+        'source-url': txtUrl,
         'pdf-url': gazette.url,
         'territory-id': gazette.territory_id,
         date: gazette.date,
@@ -274,7 +315,10 @@ async function cachePdf(
     return cdnUrl
   }
 
-  // Baixar o PDF
+  return downloadSlots.run(() => downloadAndStorePdf(originalUrl, key, cdnUrl))
+}
+
+async function downloadAndStorePdf(originalUrl: string, key: string, cdnUrl: string): Promise<string | null> {
   let pdfBuffer: ArrayBuffer
   try {
     await pdfLimiter.acquire()

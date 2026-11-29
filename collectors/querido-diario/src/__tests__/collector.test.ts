@@ -19,7 +19,7 @@ import crypto from 'node:crypto'
 import { HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
 import { gazetteKey, USER_AGENT } from '@fiscal-digital/engine'
 import type { Gazette } from '@fiscal-digital/engine'
-import { LOOKBACK_DAYS, sinceWithLookback, nextWatermark, cityIdFromGazetteKey, buildCollectorMessage, rawTxtKey, cacheRawTxt } from '../collector'
+import { LOOKBACK_DAYS, sinceWithLookback, nextWatermark, cityIdFromGazetteKey, buildCollectorMessage, rawTxtKey, cacheRawTxt, Semaphore, MAX_CONCURRENT_DOWNLOADS } from '../collector'
 
 const mockFetch = jest.fn()
 global.fetch = mockFetch
@@ -225,5 +225,43 @@ describe('cacheRawTxt', () => {
     )
     mockFetch.mockResolvedValue({ ok: true, status: 200, text: async () => 'texto' })
     await expect(cacheRawTxt(makeGazette())).resolves.toBe(false)
+  })
+})
+
+describe('Semaphore', () => {
+  const deferred = () => {
+    let resolve!: () => void
+    const promise = new Promise<void>(r => { resolve = r })
+    return { promise, resolve }
+  }
+
+  it('nunca passa de `max` tarefas simultâneas', async () => {
+    const sem = new Semaphore(MAX_CONCURRENT_DOWNLOADS)
+    let active = 0
+    let peak = 0
+    const gates = Array.from({ length: 10 }, deferred)
+    const runs = gates.map(g => sem.run(async () => {
+      active++
+      peak = Math.max(peak, active)
+      await g.promise
+      active--
+    }))
+    for (const g of gates) {
+      await new Promise(r => setImmediate(r))
+      g.resolve()
+    }
+    await Promise.all(runs)
+    expect(peak).toBe(MAX_CONCURRENT_DOWNLOADS)
+    expect(active).toBe(0)
+  })
+
+  it('libera o slot quando a tarefa falha', async () => {
+    const sem = new Semaphore(1)
+    await expect(sem.run(async () => { throw new Error('boom') })).rejects.toThrow('boom')
+    await expect(sem.run(async () => 'ok')).resolves.toBe('ok')
+  })
+
+  it('rejeita max inválido', () => {
+    expect(() => new Semaphore(0)).toThrow()
   })
 })
